@@ -28,6 +28,7 @@ mod power;
 mod quick_actions;
 mod rename;
 mod resources;
+mod search;
 mod session;
 mod sound;
 mod spatial_player;
@@ -49,6 +50,7 @@ mod office_text;
 mod palette;
 mod pdf_pages;
 mod pe_info;
+mod people;
 mod properties;
 mod settings;
 mod settings_window;
@@ -120,6 +122,10 @@ fn main() {
         power::set_mode(loaded.power_saving, loaded.power_saving_below);
         files_ext_music::set_streaming_enhance(loaded.extensions.music_enhance.strength());
         settings::apply_spatial(&loaded);
+        crate::people::configure(
+            loaded.search_filters.people_enabled,
+            loaded.search_filters.people_models.clone(),
+        );
         app_lock::configure(&loaded.lock, true);
         memory_log::start();
         power::refresh();

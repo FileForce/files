@@ -7,6 +7,15 @@ version's notes under "Unreleased", then rename it when you tag.
 
 ## Unreleased
 
+## 0.1.38
+
+- **People search on this device**: opt in in Settings → Search → People and choose your InsightFace ONNX models to index faces in photos and sampled video frames. People appear in the sidebar and in global natural-language search; rename people, merge identities and browse their photos and videos. Indexing and matching stay on your Mac or PC; Files does not download the models.
+- Global search now answers fast filename and filter matches immediately, then merges local semantic matches asynchronously with Reciprocal Rank Fusion.
+- Smart Folders adds **Configurations**: NixOS and Niri files, common `config.*` and `settings.json` files, and configuration formats under `.config`, gathered in the background.
+- Pro and Dual show a **`.` current-folder row** next to `..`. Its Preview, Properties and recursively calculated size are those of the folder itself, while mass selection and file operations leave it alone.
+- Background work has a typed task system with per-file progress and failure counts in DevTools → Tasks. Face indexing reports its progress, and the People sidebar no longer repeatedly scans the whole index for every rendered frame.
+- Settings → General → **Lock now** dismisses the settings window before locking Files, so authentication returns directly to the unlocked workspace.
+
 ## 0.1.37
 
 - macOS: multi-image HEIC and AVIF previews now include every frame instead of only the first. Existing previews are regenerated automatically.

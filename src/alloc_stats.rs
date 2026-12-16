@@ -1,9 +1,11 @@
 //! Counts allocations, reallocations and bytes (debug builds only), for
 //! Console → Resources and the allocation audit tests.
 
+#[cfg(debug_assertions)]
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+#[cfg(debug_assertions)]
 pub struct Counting;
 
 static ALLOCS: AtomicU64 = AtomicU64::new(0);
@@ -12,6 +14,7 @@ static FREES: AtomicU64 = AtomicU64::new(0);
 static BYTES: AtomicU64 = AtomicU64::new(0);
 
 // SAFETY: every call goes straight to the system allocator; only counters are added.
+#[cfg(debug_assertions)]
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCS.fetch_add(1, Relaxed);

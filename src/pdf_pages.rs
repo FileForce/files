@@ -62,21 +62,27 @@ pub fn pages(path: &Path) -> Pages {
     known.insert(dir.clone(), Pages::default());
     drop(known);
     let source = path.to_path_buf();
-    let job = crate::tasks::queue("pdf pages", source.display().to_string());
-    std::thread::spawn(move || {
-        crate::tasks::start(job);
-        let result = render(&source, &dir);
-        crate::tasks::finish(job, result.clone());
-        if let Err(error) = result {
-            state()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entry(dir)
-                .or_default()
-                .error = Some(error);
-            READY.fetch_add(1, Ordering::Relaxed);
-        }
+    let task = file_force_task::Task::new((source.clone(), dir), |input| {
+        Box::pin(async move {
+            let (source, dir) = input;
+            let result = render(&source, &dir);
+            if let Err(error) = &result {
+                state()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .entry(dir)
+                    .or_default()
+                    .error = Some(error.clone());
+                READY.fetch_add(1, Ordering::Relaxed);
+            }
+            result
+        })
     });
+    drop(file_force_task::spawn_result_named(
+        "pdf pages",
+        source.display().to_string(),
+        task,
+    ));
     Pages::default()
 }
 

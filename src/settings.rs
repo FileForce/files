@@ -549,6 +549,10 @@ pub struct SearchFilterSettings {
     pub global_off: Vec<String>,
     /// Where Cmd-K searches; empty means the home folder.
     pub global_folder: Option<PathBuf>,
+    /// Local face indexing never starts until explicitly enabled.
+    pub people_enabled: bool,
+    /// User-supplied InsightFace ONNX models (`det_10g.onnx`, `w600k_r50.onnx`).
+    pub people_models: Option<PathBuf>,
 }
 
 impl SearchFilterSettings {
@@ -1125,7 +1129,7 @@ pub struct ExtensionSettings {
     pub music_head_tracking: bool,
     /// Live output channel levels in DevTools → Audio.
     pub music_devtools_channels: bool,
-    /// Smart collections of media, programs and duplicate files.
+    /// Smart collections of media, programs, configurations and duplicate files.
     pub smart_folders: bool,
     /// Quick Look and the preview panel's look inside files.
     pub preview: bool,

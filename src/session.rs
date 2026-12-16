@@ -46,6 +46,7 @@ pub fn place_of(location: Location) -> Option<String> {
         Location::Trash => Some("trash".into()),
         Location::Tag(_) => Some(format!("tag:{}", location.tag_name()?)),
         Location::Smart(folder) => Some(format!("smart:{}", folder.key())),
+        Location::Person(id) => Some(format!("person:{id}")),
         Location::Dir(_) => Some(format!("path:{}", location.path()?.display())),
         Location::Remote(_) => None,
     }
@@ -62,6 +63,9 @@ pub fn location_of(place: &str) -> Option<Location> {
             }
             if let Some(key) = place.strip_prefix("smart:") {
                 return files_ext_smart_folders::SmartFolder::from_key(key).map(Location::Smart);
+            }
+            if let Some(id) = place.strip_prefix("person:") {
+                return id.parse().ok().map(Location::Person);
             }
             let path = PathBuf::from(place.strip_prefix("path:")?);
             path.is_dir().then(|| Location::from_path(&path))

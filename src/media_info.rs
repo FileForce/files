@@ -44,24 +44,58 @@ fn key(path: &Path) -> Option<Key> {
     Some((path.to_path_buf(), metadata.modified().ok(), metadata.len()))
 }
 
+struct DetailsError {
+    sections: Vec<Section>,
+    message: String,
+}
+
+impl std::fmt::Display for DetailsError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+type DetailsTask = file_force_task::PreparedTask<
+    (Key, fn(Key) -> Result<Vec<Section>, DetailsError>),
+    Result<Vec<Section>, DetailsError>,
+>;
+
+fn details_task(key: Key) -> DetailsTask {
+    fn read_key(key: Key) -> Result<Vec<Section>, DetailsError> {
+        let sections = read(&key.0);
+        let failed = sections
+            .iter()
+            .flat_map(|section| &section.rows)
+            .find(|(label, _)| label == "Error" || label == "Details")
+            .map(|(_, value)| value.clone());
+        match failed {
+            Some(message) => Err(DetailsError {
+                sections: sections.clone(),
+                message,
+            }),
+            None => Ok(sections),
+        }
+    }
+    file_force_task::prepare_result_named(
+        "file details",
+        key.0.display().to_string(),
+        file_force_task::synchronous(key, read_key).background(false),
+    )
+}
+
 /// One worker reads in turn, so browsing a folder never floods the disk.
-fn worker() -> &'static std::sync::mpsc::Sender<(Key, u64)> {
-    static WORKER: OnceLock<std::sync::mpsc::Sender<(Key, u64)>> = OnceLock::new();
+fn worker() -> &'static std::sync::mpsc::Sender<DetailsTask> {
+    static WORKER: OnceLock<std::sync::mpsc::Sender<DetailsTask>> = OnceLock::new();
     WORKER.get_or_init(|| {
-        let (sender, receiver) = std::sync::mpsc::channel::<(Key, u64)>();
+        let (sender, receiver) = std::sync::mpsc::channel::<DetailsTask>();
         std::thread::spawn(move || {
-            for (key, job) in receiver {
-                if !crate::tasks::start(job) {
+            for task in receiver {
+                let key = task.input().0.clone();
+                let Some(result) = task.run().wait_optional() else {
                     state().asked.remove(&key);
                     continue;
-                }
-                let sections = read(&key.0);
-                let failed = sections
-                    .iter()
-                    .flat_map(|section| &section.rows)
-                    .find(|(label, _)| label == "Error" || label == "Details")
-                    .map(|(_, value)| value.clone());
-                crate::tasks::finish(job, failed.map_or(Ok(()), Err));
+                };
+                let sections = result.unwrap_or_else(|error| error.sections);
                 let mut state = state();
                 // Small cache: the last couple hundred files looked at.
                 if state.done.len() > 256 {
@@ -85,8 +119,7 @@ pub fn sections(path: &Path) -> Option<Vec<Section>> {
         return Some(done.clone());
     }
     if state.asked.insert(key.clone()) {
-        let job = crate::tasks::queue("file details", path.display().to_string());
-        let _ = worker().send((key, job));
+        let _ = worker().send(details_task(key));
     }
     None
 }

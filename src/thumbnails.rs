@@ -205,11 +205,12 @@ fn enqueue(path: &Path, cached: PathBuf) {
         } else {
             &state.queue
         };
-        let job = crate::tasks::queue(job_kind(&cached), path.display().to_string());
+        let kind = job_kind(&cached);
+        let task = conversion_task(path.to_path_buf(), cached, kind);
         let _ = queue
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .send((path.to_path_buf(), cached, job));
+            .send(task);
     }
 }
 
@@ -372,35 +373,49 @@ pub fn generation() -> u64 {
     state().generation.load(Ordering::Relaxed)
 }
 
+type ConversionTask = file_force_task::PreparedTask<
+    (
+        (PathBuf, PathBuf),
+        fn((PathBuf, PathBuf)) -> std::io::Result<()>,
+    ),
+    std::io::Result<()>,
+>;
+
+fn conversion_task(source: PathBuf, target: PathBuf, kind: &'static str) -> ConversionTask {
+    fn convert_owned((source, target): (PathBuf, PathBuf)) -> std::io::Result<()> {
+        convert(&source, &target)
+    }
+    file_force_task::prepare_result_named(
+        kind,
+        source.display().to_string(),
+        file_force_task::synchronous((source, target), convert_owned).background(false),
+    )
+}
+
 struct State {
-    queue: Mutex<Sender<(PathBuf, PathBuf, u64)>>,
-    quick_look: Mutex<Sender<(PathBuf, PathBuf, u64)>>,
+    queue: Mutex<Sender<ConversionTask>>,
+    quick_look: Mutex<Sender<ConversionTask>>,
     queued: Mutex<HashSet<PathBuf>>,
     /// Targets whose conversion failed, and why, so callers stop waiting.
     failed: Mutex<HashMap<PathBuf, String>>,
     generation: AtomicU64,
 }
 
-fn worker(name: &str) -> Sender<(PathBuf, PathBuf, u64)> {
-    let (sender, receiver) = channel::<(PathBuf, PathBuf, u64)>();
+fn worker(name: &str) -> Sender<ConversionTask> {
+    let (sender, receiver) = channel::<ConversionTask>();
     std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
-            while let Ok((source, target, job)) = receiver.recv() {
-                // Cancelled in DevTools → Tasks while it waited.
-                if !crate::tasks::start(job) {
+            while let Ok(task) = receiver.recv() {
+                let target = task.input().0.1.clone();
+                let Some(result) = task.run().wait_optional() else {
                     state()
                         .queued
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .remove(&target);
                     continue;
-                }
-                let result = convert(&source, &target);
-                crate::tasks::finish(
-                    job,
-                    result.as_ref().map(|_| ()).map_err(ToString::to_string),
-                );
+                };
                 if let Err(error) = result {
                     state()
                         .failed

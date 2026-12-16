@@ -349,6 +349,7 @@ fn location_icon(location: Location) -> IconName {
         Location::Trash => IconName::Trash,
         Location::Tag(_) => IconName::Tag,
         Location::Smart(folder) => folder.icon(),
+        Location::Person(_) => IconName::User,
         Location::Dir(_)
             if location
                 .path()

@@ -4,6 +4,26 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=Bundle.toml");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        let compiler = std::env::var("CC").unwrap_or_else(|_| "clang".into());
+        if let Ok(output) = std::process::Command::new(compiler)
+            .arg("--print-resource-dir")
+            .output()
+            && output.status.success()
+        {
+            let resource = std::path::PathBuf::from(
+                String::from_utf8_lossy(&output.stdout).trim().to_string(),
+            );
+            let runtime = resource.join("lib/darwin/libclang_rt.osx.a");
+            if runtime.is_file() {
+                println!(
+                    "cargo:rustc-link-search=native={}",
+                    runtime.parent().unwrap().display()
+                );
+                println!("cargo:rustc-link-lib=static=clang_rt.osx");
+            }
+        }
+    }
     // Windows: GPUI loads the window icon as resource 1 of the exe; the
     // installer's shortcut and Explorer read it from there too.
     #[cfg(windows)]

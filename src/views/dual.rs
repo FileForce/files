@@ -223,6 +223,7 @@ impl FileExplorer {
                         this.focus_main(window, cx);
                         this.active_pane = pane;
                         this.parent_selected = true;
+                        this.current_selected = false;
                         match pane {
                             Pane::Left => this.left.selected = None,
                             Pane::Right => this.right.selected = None,
@@ -249,6 +250,77 @@ impl FileExplorer {
                     .child(div().w(px(58.)))
                     .into_any_element()
             });
+        let current = (self.query.trim().is_empty()
+            && matches!(location, Location::Dir(_) | Location::Remote(_)))
+        .then(|| crate::model::folder_entry(location))
+        .flatten()
+        .map(|entry| {
+            h_flex()
+                .id(("dual-current-folder", pane as usize))
+                .h(px(34.))
+                .px_3()
+                .items_center()
+                .gap_2()
+                .border_b_1()
+                .border_color(palette.border)
+                .bg(if active && self.current_selected {
+                    palette.selection
+                } else {
+                    transparent_black()
+                })
+                .text_color(palette.muted)
+                .hover(|style| style.bg(palette.hover))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus_main(window, cx);
+                    this.active_pane = pane;
+                    this.parent_selected = false;
+                    this.current_selected = true;
+                    match pane {
+                        Pane::Left => this.left.selected = None,
+                        Pane::Right => this.right.selected = None,
+                    }
+                    cx.notify();
+                }))
+                .on_double_click(cx.listener(move |this, _, window, cx| {
+                    this.active_pane = pane;
+                    this.navigate(location, window, cx);
+                }))
+                .context_menu(file_context_menu(entry.clone(), cx.entity()))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(IconName::Folder)
+                                .small()
+                                .text_color(palette.folder),
+                        )
+                        .child(div().text_xs().child(".")),
+                )
+                .child(
+                    div()
+                        .w(px(116.))
+                        .text_size(px(10.))
+                        .text_color(palette.muted)
+                        .child(crate::settings::format_demo_date(
+                            &entry.modified,
+                            settings.date_time,
+                        )),
+                )
+                .child(
+                    div()
+                        .w(px(58.))
+                        .text_right()
+                        .text_size(px(10.))
+                        .text_color(palette.muted)
+                        .child(crate::properties::demo_human_size(
+                            &entry,
+                            settings.human_sizes,
+                        )),
+                )
+                .into_any_element()
+        });
 
         v_flex()
             .id(("dual-pane", pane as usize))
@@ -272,6 +344,7 @@ impl FileExplorer {
                     this.focus_main(window, cx);
                     if this.active_pane != pane {
                         this.parent_selected = false;
+                        this.current_selected = false;
                     }
                     this.active_pane = pane;
                     cx.notify();
@@ -324,7 +397,7 @@ impl FileExplorer {
                         }),
                     )
                     .overflow_y_scrollbar()
-                    .child(v_flex().children(parent).children(rows)),
+                    .child(v_flex().children(parent).children(current).children(rows)),
             )
             .into_any_element()
     }

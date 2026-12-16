@@ -76,29 +76,33 @@ pub fn preview(path: &Path) -> Option<(String, PreviewContent)> {
     known.insert(key.clone(), None);
     drop(known);
     let name = extension.manifest().name.to_string();
-    let job = crate::tasks::queue("extension preview", format!("{name}: {}", path.display()));
-    std::thread::spawn(move || {
-        crate::tasks::start(job);
-        let made = extension.preview().map(|provider| provider.preview(&key.0));
-        let result = match made {
-            Some(Ok(content)) => {
-                let mut cache = cache()
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                // One preview per file (its older versions go), and only the
-                // last files looked at: previews of archives can be big.
-                cache.retain(|(path, _), done| *path != key.0 || done.is_none());
-                if cache.len() >= MAX_PREVIEWS {
-                    cache.clear();
+    let task = file_force_task::Task::new((extension, key, name), |input| {
+        Box::pin(async move {
+            let (extension, key, name) = input;
+            let made = extension.preview().map(|provider| provider.preview(&key.0));
+            let result = match made {
+                Some(Ok(content)) => {
+                    let mut cache = cache()
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    cache.retain(|(path, _), done| *path != key.0 || done.is_none());
+                    if cache.len() >= MAX_PREVIEWS {
+                        cache.clear();
+                    }
+                    cache.insert(key, Some((name, content)));
+                    Ok(())
                 }
-                cache.insert(key, Some((name, content)));
-                Ok(())
-            }
-            Some(Err(error)) => Err(error.to_string()),
-            None => Ok(()),
-        };
-        crate::tasks::finish(job, result);
-        READY.fetch_add(1, Ordering::Relaxed);
+                Some(Err(error)) => Err(error.to_string()),
+                None => Ok(()),
+            };
+            READY.fetch_add(1, Ordering::Relaxed);
+            result
+        })
     });
+    drop(file_force_task::spawn_result_named(
+        "extension preview",
+        format!("{}: {}", extension.manifest().name, path.display()),
+        task,
+    ));
     None
 }

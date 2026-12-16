@@ -124,6 +124,7 @@ pub fn parts() -> Vec<Part> {
     let events = files_sdk::log::events().len();
     let notifications = files_sdk::log::notifications().len();
     let players = crate::video::OPEN_PLAYERS.load(std::sync::atomic::Ordering::Relaxed);
+    let (faces, people_files, people_memory, people_disk) = crate::people::index_stats();
     let tracks = files_ext_music::local::library_len();
     let thumbnails = crate::thumbnails::cache_dir()
         .map(|dir| folder_size(&dir))
@@ -165,6 +166,15 @@ pub fn parts() -> Vec<Part> {
             count: format!("{players} open"),
             bytes: None,
             note: "VLC: a video preview or the music player",
+        },
+        Part {
+            name: "People index",
+            count: format!(
+                "{faces} faces · {people_files} files · {} on disk",
+                size(people_disk)
+            ),
+            bytes: Some(people_memory),
+            note: "Face embeddings in RAM; vectors are appended to people-index.bin",
         },
         Part {
             name: "Console journal",

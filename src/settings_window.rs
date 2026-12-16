@@ -9,8 +9,9 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, actions, div, px,
+    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Window, actions,
+    div, img, px,
 };
 
 use crate::app::AppearanceSettings;
@@ -22,7 +23,7 @@ use crate::settings::{
 };
 
 /// Tabs in the sidebar: General … Accessibility, Developer.
-const SECTION_COUNT: usize = 11;
+const SECTION_COUNT: usize = 12;
 const EXTENSIONS_TAB: usize = 2;
 
 actions!(
@@ -65,6 +66,10 @@ pub struct SettingsWindow {
     error: Option<String>,
     new_pattern: Entity<InputState>,
     new_extension: Entity<InputState>,
+    people_tab: bool,
+    selected_person: Option<u64>,
+    selected_person_artifact: Option<std::path::PathBuf>,
+    person_name: Entity<InputState>,
     /// The Default apps row whose app list is unfolded.
     expanded_extension: Option<String>,
     /// Where focus goes back to when the modal closes.
@@ -293,6 +298,10 @@ impl SettingsWindow {
             error: crate::settings::load_error(),
             new_extension: cx
                 .new(|cx| InputState::new(window, cx).placeholder("Extension, e.g. odt")),
+            people_tab: false,
+            selected_person: None,
+            selected_person_artifact: None,
+            person_name: cx.new(|cx| InputState::new(window, cx).placeholder("Person's name")),
             expanded_extension: None,
             return_focus: None,
             just_saved: false,
@@ -355,6 +364,10 @@ impl SettingsWindow {
                 self.error = None;
                 let draft = self.draft.clone();
                 draft.apply_permissions();
+                crate::people::configure(
+                    draft.search_filters.people_enabled,
+                    draft.search_filters.people_models.clone(),
+                );
                 // A new license may unlock installed Pro plugins.
                 self.plugins = crate::plugins::load_installed(&draft);
                 self.appearance.update(cx, |appearance, cx| {
@@ -994,7 +1007,10 @@ impl SettingsWindow {
                     })),
                     palette,
                 ))
-                .child(h_flex().child(Button::new("lock-now").small().icon(IconName::Lock).label(tr(language, "Lock now", "Заблокировать сейчас")).disabled(!self.original.lock.enabled).on_click(|_, _, _| crate::app_lock::lock())))
+                .child(h_flex().child(Button::new("lock-now").small().icon(IconName::Lock).label(tr(language, "Lock now", "Заблокировать сейчас")).disabled(!self.original.lock.enabled).on_click(cx.listener(|this, _, window, cx| {
+                    crate::app_lock::lock();
+                    this.dismiss(window, cx);
+                }))))
                 .child(div().text_xs().text_color(palette.faint).child(tr(
                     language,
                     "Every Files window shows only the lock screen until you unlock. No password of Files' own is kept. Lock now works once the setting is saved.",
@@ -1526,6 +1542,391 @@ impl SettingsWindow {
             swatches = swatches.child(swatch(value, cx));
         }
         swatches
+    }
+
+    fn render_search(&mut self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let language = self.draft.language;
+        v_flex()
+            .p_5()
+            .gap_4()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(option_button("search-general", tr(language, "General", "Общие"), !self.people_tab).on_click(cx.listener(|this, _, _, cx| {
+                        this.people_tab = false;
+                        cx.notify();
+                    })))
+                    .child(option_button("search-people", tr(language, "People", "Люди"), self.people_tab).on_click(cx.listener(|this, _, _, cx| {
+                        this.people_tab = true;
+                        cx.notify();
+                    }))),
+            )
+            .child(if self.people_tab {
+                self.render_people_search(palette, cx)
+            } else {
+                v_flex()
+                    .gap_3()
+                    .child(section(IconName::Search, tr(language, "Hybrid search", "Гибридный поиск"), palette))
+                    .child(note(tr(language, "Fast filename and filter results appear immediately. Local semantic providers merge their matches asynchronously. Choose the global search folder in General.", "Быстрые результаты по именам и фильтрам появляются сразу. Локальные семантические результаты добавляются асинхронно. Папка глобального поиска выбирается в разделе «Общие»."), palette))
+                    .into_any_element()
+            })
+            .into_any_element()
+    }
+
+    fn render_people_search(&mut self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let language = self.draft.language;
+        let status = crate::people::status();
+        let people = crate::people::people();
+        v_flex()
+            .gap_3()
+            .child(section(IconName::User, tr(language, "People", "Люди"), palette))
+            .child(Switch::new("people-search-enabled")
+                .label(tr(language, "Index faces on this device", "Индексировать лица на этом устройстве"))
+                .checked(self.draft.search_filters.people_enabled)
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    this.draft.search_filters.people_enabled = *checked;
+                    cx.notify();
+                })))
+            .child(note(tr(language, "Off by default. Photos and sampled video frames stay on this device. Save settings to start or stop scheduling indexing.", "По умолчанию выключено. Фото и кадры видео не покидают устройство. Сохраните настройки, чтобы запустить или остановить новые задачи индексации."), palette))
+            .child(setting_row(
+                tr(language, "InsightFace ONNX models", "Модели InsightFace ONNX"),
+                h_flex().gap_2().items_center()
+                    .child(div().max_w(px(220.)).truncate().text_sm().text_color(palette.muted).child(self.draft.search_filters.people_models.as_ref().map(|path| path.display().to_string()).unwrap_or_else(|| tr(language, "Not selected", "Не выбрано").to_string())))
+                    .child(Button::new("people-models").small().icon(IconName::FolderOpen).label(tr(language, "Choose…", "Выбрать…")).on_click(cx.listener(|this, _, _, cx| this.choose_people_models(cx)))),
+                palette,
+            ))
+            .child(note(tr(language, "Place det_10g.onnx and w600k_r50.onnx in this folder. Models are user-supplied and are never downloaded by Files; their InsightFace license permits non-commercial research use.", "Поместите det_10g.onnx и w600k_r50.onnx в эту папку. Files не скачивает модели; их лицензия InsightFace разрешает некоммерческое исследовательское использование."), palette))
+            .child(h_flex().gap_2().items_center()
+                .child(Button::new("people-index-now").small().icon(IconName::RefreshCw).label(tr(language, "Index now", "Индексировать")).disabled(status.running || !crate::people::models_ready(self.draft.search_filters.people_models.as_deref())).on_click(cx.listener(|this, _, _, cx| {
+                    crate::people::start(this.draft.search_filters.people_models.clone());
+                    cx.notify();
+                })))
+                .child(div().text_xs().text_color(palette.muted).child(if status.running {
+                    format!("{} / {}", status.indexed, status.total)
+                } else if let Some(error) = status.error {
+                    error
+                } else {
+                    tr(language, "One video frame every 30 seconds, at most 40 frames per video.", "Один кадр видео каждые 30 секунд, не более 40 кадров на видео.").to_string()
+                })))
+            .child(section(IconName::User, tr(language, "Indexed people", "Найденные люди"), palette))
+            .children(people.into_iter().map(|(person, count)| {
+                let id = person.id;
+                h_flex().gap_2().items_center().p_2().rounded_md().border_1().border_color(palette.border)
+                    .child(div().relative().size(px(48.)).flex_shrink_0().rounded_md().overflow_hidden().bg(palette.accent_soft).flex().items_center().justify_center()
+                        .child(Icon::new(IconName::User).text_color(palette.accent))
+                        .when_some(crate::people::thumbnail(&person.cover), |this, cover| {
+                            this.child(img(cover).absolute().inset_0().size_full().object_fit(ObjectFit::Cover))
+                        }))
+                    .child(v_flex().flex_1().child(div().text_sm().child(person.name)).child(div().text_xs().text_color(palette.muted).child(format!("{count} files"))))
+                    .child(Button::new(("person-select", id as usize)).ghost().small().label(tr(language, "Edit", "Изменить")).on_click(cx.listener(move |this, _, window, cx| {
+                        this.selected_person = Some(id);
+                        this.selected_person_artifact = crate::people::files(id).into_iter().next();
+                        if let Some(person) = crate::people::person(id) {
+                            let name = person.name;
+                            this.person_name.update(cx, |input, cx| input.set_value(name, window, cx));
+                        }
+                        cx.notify();
+                    })))
+                    .into_any_element()
+            }))
+            .into_any_element()
+    }
+
+    fn render_person_modal(
+        &mut self,
+        id: u64,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let language = self.draft.language;
+        let artifacts = crate::people::files(id);
+        let selected = self
+            .selected_person_artifact
+            .clone()
+            .or_else(|| artifacts.first().cloned());
+        let title = crate::people::person(id)
+            .map(|person| person.name)
+            .unwrap_or_else(|| tr(language, "Person", "Человек").to_string());
+        div()
+            .absolute()
+            .inset_0()
+            .bg(gpui_kit::rgba(0x00000088))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w(px(720.))
+                    .h(px(520.))
+                    .rounded_lg()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.window)
+                    .child(
+                        h_flex()
+                            .p_3()
+                            .gap_2()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(palette.border)
+                            .child(div().flex_1().text_base().child(title))
+                            .child(
+                                Button::new("person-close")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::X)
+                                    .label(tr(language, "Close", "Закрыть"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.selected_person = None;
+                                        this.selected_person_artifact = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .p_3()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .rounded_md()
+                                            .overflow_hidden()
+                                            .bg(palette.sidebar)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                Icon::new(IconName::Image)
+                                                    .text_color(palette.faint),
+                                            )
+                                            .when_some(
+                                                selected
+                                                    .as_ref()
+                                                    .and_then(|path| crate::people::preview(path)),
+                                                |this, preview| {
+                                                    this.child(
+                                                        img(preview)
+                                                            .absolute()
+                                                            .inset_0()
+                                                            .size_full()
+                                                            .object_fit(ObjectFit::Contain),
+                                                    )
+                                                },
+                                            ),
+                                    )
+                                    .child(
+                                        div().truncate().text_xs().text_color(palette.muted).child(
+                                            selected
+                                                .as_ref()
+                                                .map(|path| path.display().to_string())
+                                                .unwrap_or_default(),
+                                        ),
+                                    )
+                                    .when_some(selected.clone(), |this, path| {
+                                        this.child(
+                                            Button::new("person-artifact-open")
+                                                .secondary()
+                                                .small()
+                                                .icon(IconName::ExternalLink)
+                                                .label(tr(
+                                                    language,
+                                                    "Open in default app",
+                                                    "Открыть в приложении",
+                                                ))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let overrides = this
+                                                        .appearance
+                                                        .read(cx)
+                                                        .default_apps
+                                                        .clone();
+                                                    this.error = crate::default_apps::open(
+                                                        &path, &overrides,
+                                                    )
+                                                    .err()
+                                                    .map(|error| error.to_string());
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("person-artifacts")
+                                    .w(px(210.))
+                                    .h_full()
+                                    .overflow_y_scrollbar()
+                                    .border_l_1()
+                                    .border_color(palette.border)
+                                    .child(v_flex().p_2().gap_2().children(
+                                        artifacts.into_iter().enumerate().map(|(index, path)| {
+                                            let name = path
+                                                .file_name()
+                                                .map(|name| name.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| path.display().to_string());
+                                            let chosen = selected.as_ref() == Some(&path);
+                                            let clicked = path.clone();
+                                            h_flex()
+                                                .id(("person-artifact", index))
+                                                .cursor_pointer()
+                                                .gap_2()
+                                                .items_center()
+                                                .p_1()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(if chosen {
+                                                    palette.accent
+                                                } else {
+                                                    palette.border
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.selected_person_artifact =
+                                                        Some(clicked.clone());
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .relative()
+                                                        .size(px(56.))
+                                                        .flex_shrink_0()
+                                                        .rounded_sm()
+                                                        .overflow_hidden()
+                                                        .bg(palette.accent_soft)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(
+                                                            Icon::new(
+                                                                if crate::people::is_video(&path) {
+                                                                    IconName::Video
+                                                                } else {
+                                                                    IconName::Image
+                                                                },
+                                                            )
+                                                            .text_color(palette.muted),
+                                                        )
+                                                        .when_some(
+                                                            crate::people::thumbnail(&path),
+                                                            |this, preview| {
+                                                                this.child(
+                                                                    img(preview)
+                                                                        .absolute()
+                                                                        .inset_0()
+                                                                        .size_full()
+                                                                        .object_fit(
+                                                                            ObjectFit::Cover,
+                                                                        ),
+                                                                )
+                                                            },
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .child(name),
+                                                )
+                                                .into_any_element()
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .p_3()
+                            .gap_2()
+                            .items_center()
+                            .border_t_1()
+                            .border_color(palette.border)
+                            .child(div().w(px(280.)).child(Input::new(&self.person_name)))
+                            .child(
+                                Button::new("person-rename")
+                                    .small()
+                                    .label(tr(language, "Save name", "Сохранить имя"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let name = this.person_name.read(cx).value().to_string();
+                                        this.error = crate::people::rename(id, &name).err();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .p_3()
+                            .gap_2()
+                            .flex_wrap()
+                            .border_t_1()
+                            .border_color(palette.border)
+                            .child(div().text_xs().text_color(palette.muted).child(tr(
+                                language,
+                                "Merge into:",
+                                "Объединить с:",
+                            )))
+                            .children(
+                                crate::people::people()
+                                    .into_iter()
+                                    .filter(|(person, _)| person.id != id)
+                                    .map(|(person, _)| {
+                                        let target = person.id;
+                                        Button::new(("person-merge", target as usize))
+                                            .ghost()
+                                            .small()
+                                            .label(person.name)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.error = crate::people::merge(id, target).err();
+                                                if this.error.is_none() {
+                                                    this.selected_person = Some(target);
+                                                    this.selected_person_artifact =
+                                                        crate::people::files(target)
+                                                            .into_iter()
+                                                            .next();
+                                                    if let Some(person) =
+                                                        crate::people::person(target)
+                                                    {
+                                                        this.person_name.update(cx, |input, cx| {
+                                                            input.set_value(person.name, window, cx)
+                                                        });
+                                                    }
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .into_any_element()
+                                    }),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn choose_people_models(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("InsightFace ONNX models".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |this, cx| {
+                    this.draft.search_filters.people_models = Some(path);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     /// The `key:` filters an extension adds to search, with where each works.
@@ -4956,6 +5357,7 @@ impl Render for SettingsWindow {
             ),
             (IconName::Volume2, tr(language, "Sound", "Звук")),
             (IconName::HardDrive, tr(language, "Storage", "Хранилище")),
+            (IconName::Search, tr(language, "Search", "Поиск")),
         ];
         let content = match self.active_tab {
             0 => self.render_general(palette, cx),
@@ -4968,7 +5370,8 @@ impl Render for SettingsWindow {
             7 => self.render_accessibility(palette, cx),
             8 => self.render_developer(palette, cx),
             9 => self.render_sound(palette, cx),
-            _ => self.render_storage(palette, cx),
+            10 => self.render_storage(palette, cx),
+            _ => self.render_search(palette, cx),
         };
         let path = settings_path()
             .map(|path| path.display().to_string())
@@ -4982,6 +5385,7 @@ impl Render for SettingsWindow {
             });
 
         v_flex()
+            .relative()
             .track_focus(&self.focus_handle)
             .key_context("Settings")
             .on_action(cx.listener(Self::close))
@@ -5194,6 +5598,9 @@ impl Render for SettingsWindow {
                             })),
                     )),
             )
+            .when_some(self.selected_person, |this, id| {
+                this.child(self.render_person_modal(id, palette, cx))
+            })
     }
 }
 

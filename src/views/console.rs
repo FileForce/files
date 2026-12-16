@@ -1291,6 +1291,26 @@ fn render_tasks(palette: Palette, cx: &mut Context<FileExplorer>) -> AnyElement 
                     .text_color(palette.video)
                     .child(error)
             }))
+            .children(job.progress.map(|progress| {
+                div()
+                    .w(px(90.))
+                    .flex_shrink_0()
+                    .text_right()
+                    .font_family("Menlo")
+                    .text_color(if progress.failed > 0 {
+                        palette.video
+                    } else {
+                        palette.muted
+                    })
+                    .child(if progress.failed > 0 {
+                        format!(
+                            "{}/{} · {} failed",
+                            progress.completed, progress.total, progress.failed
+                        )
+                    } else {
+                        format!("{}/{}", progress.completed, progress.total)
+                    })
+            }))
             .child(
                 div()
                     .w(px(70.))

@@ -51,22 +51,16 @@ fn run_in_background(
     action: QuickAction,
     selection: Vec<PathBuf>,
     answers: Vec<(String, String)>,
-    cx: &mut App,
+    _cx: &mut App,
 ) {
-    let job = crate::tasks::queue(
-        "quick action",
-        format!("{} · {} item(s)", action.title, selection.len()),
-    );
-    cx.background_executor()
-        .spawn(async move {
-            crate::tasks::start(job);
-            let result = crate::quick_actions::run(&source, &action.id, &selection, &answers);
-            crate::tasks::finish(
-                job,
-                result.as_ref().map(|_| ()).map_err(ToString::to_string),
-            );
+    let label = format!("{} · {} item(s)", action.title, selection.len());
+    let task = file_force_task::Task::new((source, action, selection, answers), |input| {
+        Box::pin(async move {
+            let (source, action, selection, answers) = input;
+            let result = crate::quick_actions::run(&source, &action.id, &selection, &answers)
+                .map_err(|error| error.to_string());
             let title = action.title.trim_end_matches('…').to_string();
-            match result {
+            match &result {
                 // Nothing to say (Show Package Contents opened a tab).
                 Ok(outcome) if outcome.summary.is_empty() && outcome.made.is_empty() => {}
                 Ok(outcome) => {
@@ -93,8 +87,14 @@ fn run_in_background(
                     );
                 }
             }
+            result.map(|_| ())
         })
-        .detach();
+    });
+    drop(file_force_task::spawn_result_named(
+        "quick action",
+        label,
+        task,
+    ));
 }
 
 enum Answer {

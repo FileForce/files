@@ -391,6 +391,7 @@ impl FileExplorer {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.focus_main(window, cx);
                         this.parent_selected = true;
+                        this.current_selected = false;
                         this.selected = None;
                         cx.notify();
                     }))
@@ -412,7 +413,75 @@ impl FileExplorer {
                     .children(columns.iter().map(|column| div().w(px(column.width()))))
                     .into_any_element()
             });
-        if files.is_empty() && parent.is_none() {
+        let current = (self.query.trim().is_empty()
+            && matches!(self.current, Location::Dir(_) | Location::Remote(_)))
+        .then(|| crate::model::folder_entry(self.current))
+        .flatten()
+        .map(|entry| {
+            h_flex()
+                .id("pro-current-folder")
+                .h(px(35.))
+                .px_4()
+                .items_center()
+                .gap_3()
+                .border_b_1()
+                .border_color(palette.border)
+                .bg(if self.current_selected {
+                    palette.selection
+                } else {
+                    transparent_black()
+                })
+                .text_color(palette.muted)
+                .hover(|style| style.bg(palette.hover))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.focus_main(window, cx);
+                    this.parent_selected = false;
+                    this.current_selected = true;
+                    this.selected = None;
+                    cx.notify();
+                }))
+                .on_double_click(cx.listener(|this, _, window, cx| {
+                    let location = this.current;
+                    this.navigate(location, window, cx);
+                }))
+                .context_menu(file_context_menu(entry.clone(), cx.entity()))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            Icon::new(IconName::Folder)
+                                .small()
+                                .text_color(palette.folder),
+                        )
+                        .child(div().text_sm().child(".")),
+                )
+                .children(columns.iter().map(|column| {
+                    let cell = div()
+                        .w(px(column.width()))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(palette.muted)
+                        .truncate();
+                    match column {
+                        ListColumn::Kind => cell.child(entry.kind.label()),
+                        ListColumn::Modified => cell.child(crate::settings::format_demo_date(
+                            &entry.modified,
+                            settings.date_time,
+                        )),
+                        ListColumn::Created => cell.child(crate::settings::format_demo_date(
+                            &entry.created,
+                            settings.date_time,
+                        )),
+                        ListColumn::Size => cell.text_right().child(
+                            crate::properties::demo_human_size(&entry, settings.human_sizes),
+                        ),
+                    }
+                }))
+                .into_any_element()
+        });
+        if files.is_empty() && parent.is_none() && current.is_none() {
             return self.render_empty_state(palette, cx);
         }
         let selection = self.selection_ids();
@@ -589,6 +658,7 @@ impl FileExplorer {
                                 let list = v_flex()
                                     .pr(px(SCROLLBAR_GUTTER))
                                     .children(parent)
+                                    .children(current)
                                     .child(rows);
                                 #[cfg(test)]
                                 let list = list.debug_selector(|| "pro-scroll-probe".into());

@@ -1,0 +1,8 @@
+[package]
+name = "file-force-task"
+version = "0.1.0"
+edition = "2024"
+license = "FSL-1.1-MIT"
+
+[dependencies]
+futures-executor = "0.3"

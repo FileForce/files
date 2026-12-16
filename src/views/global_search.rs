@@ -12,7 +12,6 @@ use gpui_kit::{
 };
 
 use crate::app::{AppearanceSettings, FileExplorer};
-use crate::model::searchable_entries;
 use crate::palette::Palette;
 use crate::properties::demo_human_size;
 use crate::views::files::file_icon;
@@ -84,9 +83,11 @@ pub struct GlobalSearch {
     input: Entity<InputState>,
     query: String,
     results: Vec<SearchResult>,
+    fast_results: Vec<crate::model::Entry>,
     /// Bumped per keystroke: only the newest search's results are shown.
     generation: u64,
     searching: bool,
+    deep_searching: bool,
     selected: usize,
     scroll_handle: ScrollHandle,
     _input_subscription: Subscription,
@@ -135,7 +136,8 @@ impl GlobalSearch {
             let _ = this.update(cx, |this, cx| {
                 // Typing began meanwhile: its own search answers.
                 if this.generation == 0 {
-                    this.results = results;
+                    this.fast_results = results.1;
+                    this.results = results.0;
                     this.searching = false;
                     cx.notify();
                 }
@@ -152,8 +154,10 @@ impl GlobalSearch {
             input,
             query: String::new(),
             results,
+            fast_results: Vec::new(),
             generation: 0,
             searching: true,
+            deep_searching: false,
             selected: 0,
             scroll_handle: ScrollHandle::new(),
             _input_subscription: input_subscription,
@@ -169,6 +173,7 @@ impl GlobalSearch {
         let (query, include_remote, root) =
             (self.query.clone(), self.include_remote, self.root.clone());
         self.searching = true;
+        self.deep_searching = crate::search::routes_to_deep(&query);
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -180,6 +185,14 @@ impl GlobalSearch {
             {
                 return;
             }
+            let deep_root = root.clone();
+            let deep_query = query.clone();
+            let deep = cx.background_executor().spawn(async move {
+                crate::search::HybridSearcher::new(vec![std::sync::Arc::new(
+                    crate::people::PeopleSearch,
+                )])
+                .deep_path(&deep_root, &deep_query)
+            });
             let results = cx
                 .background_executor()
                 .spawn(async move { ranked_results(&root, &query, include_remote) })
@@ -188,10 +201,28 @@ impl GlobalSearch {
                 if this.generation != generation {
                     return;
                 }
-                this.results = results;
+                this.fast_results = results.1;
+                this.results = results.0;
                 this.searching = false;
                 this.selected = 0;
                 this.scroll_handle.scroll_to_item(0);
+                cx.notify();
+            });
+            let deep = deep.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                if !deep.is_empty() {
+                    this.results =
+                        crate::search::reciprocal_rank_fusion(this.fast_results.clone(), deep)
+                            .into_iter()
+                            .map(SearchResult::File)
+                            .take(MAX_RESULTS)
+                            .collect();
+                    this.scroll_handle.scroll_to_item(0);
+                }
+                this.deep_searching = false;
                 cx.notify();
             });
         })
@@ -577,6 +608,8 @@ impl Render for GlobalSearch {
                     .text_color(palette.faint)
                     .child(if self.searching {
                         "Searching…".to_string()
+                    } else if self.deep_searching {
+                        format!("{} shown · semantic search pending", self.results.len())
                     } else {
                         format!("{} shown", self.results.len())
                     })
@@ -685,7 +718,11 @@ pub(crate) fn typed_path(query: &str) -> Vec<std::path::PathBuf> {
     found
 }
 
-fn ranked_results(root: &std::path::Path, query: &str, include_remote: bool) -> Vec<SearchResult> {
+fn ranked_results(
+    root: &std::path::Path,
+    query: &str,
+    include_remote: bool,
+) -> (Vec<SearchResult>, Vec<crate::model::Entry>) {
     // A path: go there.
     let paths: Vec<SearchResult> = typed_path(query)
         .iter()
@@ -693,51 +730,36 @@ fn ranked_results(root: &std::path::Path, query: &str, include_remote: bool) -> 
         .map(SearchResult::File)
         .collect();
     if !paths.is_empty() {
-        return paths;
+        return (paths, Vec::new());
     }
     if let Some(query) = music_query(query) {
-        return files_ext_music::search_everywhere(query, MAX_RESULTS)
-            .into_iter()
-            .map(SearchResult::Track)
-            .collect();
+        return (
+            files_ext_music::search_everywhere(query, MAX_RESULTS)
+                .into_iter()
+                .map(SearchResult::Track)
+                .collect(),
+            Vec::new(),
+        );
     }
     if let Some(query) = mail_query(query) {
-        return files_ext_mail::global_search(query)
-            .unwrap_or_default()
-            .into_iter()
-            .map(SearchResult::Mail)
-            .take(MAX_RESULTS)
-            .collect();
-    }
-    let started = std::time::Instant::now();
-    let candidates: Vec<_> = searchable_entries(root)
-        .into_iter()
-        // Remote folders are searched as far as they have been browsed.
-        .chain(
-            crate::model::remote::loaded_entries()
+        return (
+            files_ext_mail::global_search(query)
+                .unwrap_or_default()
                 .into_iter()
-                .filter(move |_| include_remote),
-        )
-        .collect();
-    let listed = std::time::Instant::now();
-    let count = candidates.len();
-    let ranked =
-        crate::model::rank_entries_in(candidates, query, crate::model::SearchScope::Global);
-    // DevTools → Search: the index walk, then matching and ranking.
-    crate::tasks::record_search(crate::tasks::SearchProfile {
-        scope: "Global",
-        query: query.to_string(),
-        candidates: count,
-        results: ranked.len(),
-        list: listed - started,
-        matching: listed.elapsed(),
-        sort: std::time::Duration::ZERO,
-    });
-    ranked
-        .into_iter()
+                .map(SearchResult::Mail)
+                .take(MAX_RESULTS)
+                .collect(),
+            Vec::new(),
+        );
+    }
+    let fast = crate::search::HybridSearcher::fast_path(root, query, include_remote);
+    let shown = fast
+        .iter()
+        .cloned()
         .map(SearchResult::File)
         .take(MAX_RESULTS)
-        .collect()
+        .collect();
+    (shown, fast)
 }
 
 pub(crate) fn close_global_search(

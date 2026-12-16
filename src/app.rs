@@ -168,6 +168,7 @@ pub struct FileExplorer {
     /// Where a shift-click or shift-arrow range starts.
     pub(crate) anchor: Option<gpui_kit::SharedString>,
     pub(crate) parent_selected: bool,
+    pub(crate) current_selected: bool,
     pub show_inspector: bool,
     pub left: PaneState,
     pub right: PaneState,
@@ -327,6 +328,7 @@ impl FileExplorer {
             if matches!(event, InputEvent::Change) {
                 this.query = state.read(cx).value().to_string();
                 this.parent_selected = false;
+                this.current_selected = false;
                 this.filter_current_folder(cx);
             }
         });
@@ -334,13 +336,13 @@ impl FileExplorer {
         // The lock screen and finished smart folders redraw on change. While
         // gathering, keep the active view animating instead of waiting for the end.
         cx.spawn(async move |this, cx| {
-            let mut seen = crate::app_lock::generation() + files_ext_smart_folders::generation();
+            let mut seen = crate::app_lock::generation() + files_ext_smart_folders::generation() + crate::people::generation();
             loop {
                 let loading = this.read_with(cx, |this, _| {
                     matches!(this.current, crate::model::Location::Smart(folder) if files_ext_smart_folders::is_loading(folder))
                 }).unwrap_or(false);
                 cx.background_executor().timer(std::time::Duration::from_millis(if loading { 33 } else { 250 })).await;
-                let now = crate::app_lock::generation() + files_ext_smart_folders::generation();
+                let now = crate::app_lock::generation() + files_ext_smart_folders::generation() + crate::people::generation();
                 if now != seen || loading {
                     seen = now;
                     if this.update(cx, |_, cx| cx.notify()).is_err() {
@@ -383,6 +385,7 @@ impl FileExplorer {
             selection: Vec::new(),
             anchor: None,
             parent_selected: false,
+            current_selected: false,
             show_inspector: true,
             left: PaneState {
                 location: Location::Home,
@@ -646,6 +649,9 @@ impl FileExplorer {
 
     /// The item the preview shows (in Dual, the active pane's).
     pub fn selected_entry(&self) -> Option<crate::model::Entry> {
+        if self.current_selected {
+            return crate::model::folder_entry(self.active_location());
+        }
         entry(self.active_selection()?.as_ref())
     }
 
@@ -825,6 +831,7 @@ impl FileExplorer {
         self.right = tab.right;
         self.active_pane = tab.active_pane;
         self.parent_selected = false;
+        self.current_selected = false;
         self.notice = None;
         self.search.update(cx, |state, cx| {
             state.set_value(tab.query, window, cx);
@@ -1176,6 +1183,7 @@ impl FileExplorer {
 
     pub fn navigate(&mut self, location: Location, window: &mut Window, cx: &mut Context<Self>) {
         self.parent_selected = false;
+        self.current_selected = false;
         if self.mode == ViewMode::Dual {
             let pane = match self.active_pane {
                 Pane::Left => &mut self.left,
@@ -1259,38 +1267,62 @@ impl FileExplorer {
         let location = self.active_location();
         let files = self.entries_for(location);
         let has_parent = location.parent().is_some() && self.query.trim().is_empty();
-        if files.is_empty() && !has_parent {
+        let has_current = self.query.trim().is_empty()
+            && matches!(location, Location::Dir(_) | Location::Remote(_))
+            && crate::model::folder_entry(location).is_some();
+        if files.is_empty() && !has_parent && !has_current {
             return;
         }
         let current = self
             .active_selection()
             .and_then(|selected| files.iter().position(|file| file.id == selected));
         let target = if self.parent_selected {
-            if direction > 0 && !files.is_empty() {
+            if direction > 0 && has_current {
+                -1
+            } else if direction > 0 && !files.is_empty() {
+                0
+            } else {
+                -2
+            }
+        } else if self.current_selected {
+            if direction < 0 {
+                if has_parent { -2 } else { -1 }
+            } else if !files.is_empty() {
                 0
             } else {
                 -1
             }
         } else if let Some(index) = current {
-            if direction < 0 {
-                if index == 0 && has_parent {
+            if direction < 0 && index == 0 {
+                if has_current {
                     -1
+                } else if has_parent {
+                    -2
                 } else {
-                    index.saturating_sub(1) as isize
+                    0
                 }
+            } else if direction < 0 {
+                (index - 1) as isize
             } else {
                 (index + 1).min(files.len() - 1) as isize
             }
         } else if direction > 0 {
-            if has_parent { -1 } else { 0 }
+            if has_parent {
+                -2
+            } else if has_current {
+                -1
+            } else {
+                0
+            }
         } else if files.is_empty() {
-            -1
+            if has_current { -1 } else { -2 }
         } else {
             files.len() as isize - 1
         };
 
         if target < 0 {
-            self.parent_selected = true;
+            self.parent_selected = target == -2;
+            self.current_selected = target == -1;
             match self.mode {
                 ViewMode::Dual => match self.active_pane {
                     Pane::Left => self.left.selected = None,
@@ -1303,6 +1335,7 @@ impl FileExplorer {
         } else if let Some(file) = files.get(target as usize) {
             let id = file.id.clone();
             self.parent_selected = false;
+            self.current_selected = false;
             if self.mode == ViewMode::Dual {
                 self.select_in_pane(self.active_pane, &id, cx);
             } else if extend {
@@ -1322,6 +1355,11 @@ impl FileExplorer {
         }
         if self.parent_selected {
             self.go_up(window, cx);
+            return;
+        }
+        if self.current_selected {
+            let location = self.active_location();
+            self.navigate(location, window, cx);
             return;
         }
         if let Some(selected) = self.active_selection() {
@@ -1391,6 +1429,7 @@ impl FileExplorer {
             self.selection = selection;
             self.anchor = Some(id.to_string().into());
             self.parent_selected = false;
+            self.current_selected = false;
             self.notice = None;
             cx.notify();
         } else {
@@ -1436,6 +1475,7 @@ impl FileExplorer {
             }
         }
         self.parent_selected = false;
+        self.current_selected = false;
         cx.notify();
     }
 
@@ -1468,6 +1508,7 @@ impl FileExplorer {
         self.selected = Some(id.to_string().into());
         self.anchor = Some(anchor);
         self.parent_selected = false;
+        self.current_selected = false;
         self.notice = None;
         cx.notify();
     }
@@ -1496,6 +1537,7 @@ impl FileExplorer {
 
     pub fn select_entry(&mut self, id: &str, cx: &mut Context<Self>) {
         self.parent_selected = false;
+        self.current_selected = false;
         if self.mode == ViewMode::Dual {
             self.select_in_pane(self.active_pane, id, cx);
             return;
@@ -1509,6 +1551,7 @@ impl FileExplorer {
 
     pub fn select_in_pane(&mut self, pane: Pane, id: &str, cx: &mut Context<Self>) {
         self.parent_selected = false;
+        self.current_selected = false;
         self.active_pane = pane;
         let state = match pane {
             Pane::Left => &mut self.left,
@@ -1548,6 +1591,7 @@ impl FileExplorer {
 
     pub fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.parent_selected = false;
+        self.current_selected = false;
         self.query.clear();
         self.search.update(cx, |state, cx| {
             state.set_value("", window, cx);
@@ -1738,6 +1782,7 @@ impl FileExplorer {
         }
         self.active_pane = pane;
         self.parent_selected = false;
+        self.current_selected = false;
         cx.notify();
     }
 
@@ -2598,6 +2643,28 @@ mod tests {
     }
 
     #[test]
+    fn current_folder_meta_entry_has_the_original_folder_properties() {
+        let (view, cx) = pro_window();
+        let original = cx.read(|app| crate::model::folder_entry(view.read(app).current).unwrap());
+        cx.simulate_keystrokes("up up");
+        assert!(cx.read(|app| view.read(app).current_selected));
+        let (preview, selection) = cx.read(|app| {
+            let this = view.read(app);
+            (this.selected_entry().unwrap(), this.selection_ids())
+        });
+        assert_eq!(preview.name, original.name);
+        assert_eq!(preview.path, original.path);
+        assert_eq!(preview.metadata, original.metadata);
+        assert_eq!(preview.modified, original.modified);
+        assert_eq!(preview.created, original.created);
+        assert_eq!(
+            crate::properties::demo_size_bytes(&preview),
+            crate::properties::demo_size_bytes(&original)
+        );
+        assert!(selection.is_empty(), "meta folder is not a file selection");
+    }
+
+    #[test]
     fn pro_up_down_change_selection_and_enter_opens() {
         let (view, cx) = pro_window();
         let middle = cx.read(|app| view.read(app).selected.clone());
@@ -2610,7 +2677,7 @@ mod tests {
         cx.simulate_keystrokes("left right");
         assert_eq!(cx.read(|app| view.read(app).selected.clone()), middle);
 
-        // Up from the first row selects the ".." parent row, Enter navigates up.
+        // Up passes the "." current row, then selects ".."; Enter navigates up.
         let location = cx.read(|app| view.read(app).current);
         let parent = location.parent().expect("test location has a parent");
         for _ in 0..16 {
@@ -2632,6 +2699,7 @@ mod tests {
         view.update(cx, |this, cx| {
             this.right.selected = selected;
             this.parent_selected = false;
+            this.current_selected = false;
             cx.notify();
         });
     }
@@ -6854,8 +6922,8 @@ mod tests {
         );
         assert_eq!(
             cx.update(|_, app| settings.update(app, |this, cx| this.select_for_test(42, cx))),
-            10,
-            "clamped to the last section (Storage)"
+            11,
+            "clamped to the last section (Search)"
         );
 
         // No Console button until the user asks for it.

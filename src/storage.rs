@@ -303,9 +303,15 @@ fn trim(mut all: Vec<Entry>, limit: u64) -> u64 {
 
 /// Keeps the caches under the limit (off the UI thread).
 pub fn enforce() -> u64 {
-    crate::tasks::run("cache limit", "all caches", || {
-        Ok::<_, String>(enforce_now())
-    })
+    fn work(_: ()) -> Result<u64, String> {
+        Ok(enforce_now())
+    }
+    file_force_task::spawn_result_named(
+        "cache limit",
+        "all caches",
+        file_force_task::synchronous((), work).background(false),
+    )
+    .wait()
     .unwrap_or(0)
 }
 

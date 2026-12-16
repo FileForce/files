@@ -99,8 +99,10 @@ pub enum Location {
     Trash,
     /// Every file carrying one macOS Finder tag (interned name).
     Tag(u32),
-    /// Every video, photo, script, application or duplicate (see `smart_folders`).
+    /// Every video, photo, script, application, configuration or duplicate.
     Smart(files_ext_smart_folders::SmartFolder),
+    /// All photos and videos containing this locally indexed person.
+    Person(u64),
     Dir(u32),
 }
 
@@ -120,7 +122,12 @@ impl Location {
     pub fn path(self) -> Option<PathBuf> {
         match self {
             Self::Dir(id) => Some(fs_index::dir_path(id)),
-            Self::Recents | Self::Remote(_) | Self::Trash | Self::Tag(_) | Self::Smart(_) => None,
+            Self::Recents
+            | Self::Remote(_)
+            | Self::Trash
+            | Self::Tag(_)
+            | Self::Smart(_)
+            | Self::Person(_) => None,
         }
     }
 
@@ -173,6 +180,7 @@ impl Location {
             }
             Self::Tag(id) => tag_names::name(id),
             Self::Smart(folder) => folder.label(),
+            Self::Person(id) => crate::people::name(id).unwrap_or("Unknown person"),
             // A fork's top folder is labelled with the fork's name.
             Self::Dir(id) => {
                 match crate::forks::root_of(&fs_index::dir_path(id)).and_then(crate::forks::name) {
@@ -635,9 +643,11 @@ pub fn user_initial() -> String {
 
 pub fn folder_entry(location: Location) -> Option<Entry> {
     match location {
-        Location::Recents | Location::Trash | Location::Tag(_) | Location::Smart(_) => {
-            Some(RECENTS_FOLDER.clone())
-        }
+        Location::Recents
+        | Location::Trash
+        | Location::Tag(_)
+        | Location::Smart(_)
+        | Location::Person(_) => Some(RECENTS_FOLDER.clone()),
         Location::Remote(id) => remote::folder(id),
         Location::Dir(_) => fs_index::entry_for_path(&location.path()?),
     }
@@ -650,6 +660,10 @@ pub fn entries(location: Location, query: &str) -> Vec<Entry> {
         Location::Trash => fs_index::trash(),
         Location::Tag(_) => fs_index::tagged(location),
         Location::Smart(folder) => fs_index::smart(folder),
+        Location::Person(id) => crate::people::files(id)
+            .iter()
+            .filter_map(|path| fs_index::entry_for_path(path))
+            .collect(),
         Location::Dir(_) => fs_index::list_dir(location),
     };
     rank_entries(candidates, query)
@@ -2081,7 +2095,21 @@ mod fs_index {
     /// Duplicates keep the order they were found in (twins side by side).
     pub fn smart(folder: files_ext_smart_folders::SmartFolder) -> Vec<crate::model::Entry> {
         cached_listing(Location::Smart(folder), || {
-            let mut entries: Vec<_> = files_ext_smart_folders::files(folder)
+            let paths = files_ext_smart_folders::files(folder);
+            if files_ext_smart_folders::is_loading(folder) {
+                fn wait(folder: files_ext_smart_folders::SmartFolder) -> Result<(), String> {
+                    while files_ext_smart_folders::is_loading(folder) {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    Ok(())
+                }
+                drop(file_force_task::spawn_result_named(
+                    "smart folder",
+                    folder.label(),
+                    file_force_task::synchronous(folder, wait),
+                ));
+            }
+            let mut entries: Vec<_> = paths
                 .iter()
                 .filter_map(|path| entry_for_path(path))
                 .collect();
@@ -2163,26 +2191,33 @@ mod fs_index {
         {
             return entries.clone();
         }
-        let job = crate::tasks::queue("search index", root.display().to_string());
-        crate::tasks::start(job);
-        let mut entries = Vec::new();
-        let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::from([(root.to_path_buf(), 0)]);
-        while let Some((dir, depth)) = queue.pop_front() {
-            for entry in read_children(&dir) {
-                if entries.len() >= SEARCH_LIMIT {
-                    break;
+        fn gather(root: PathBuf) -> Result<Vec<crate::model::Entry>, String> {
+            let mut entries = Vec::new();
+            let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::from([(root, 0)]);
+            while let Some((dir, depth)) = queue.pop_front() {
+                for entry in read_children(&dir) {
+                    if entries.len() >= SEARCH_LIMIT {
+                        break;
+                    }
+                    if entry.is_folder()
+                        && depth + 1 < SEARCH_DEPTH
+                        && let Some(path) = entry.path.as_deref()
+                    {
+                        queue.push_back((path.to_path_buf(), depth + 1));
+                    }
+                    entries.push(entry);
                 }
-                if entry.is_folder()
-                    && depth + 1 < SEARCH_DEPTH
-                    && let Some(path) = entry.path.as_deref()
-                {
-                    queue.push_back((path.to_path_buf(), depth + 1));
-                }
-                entries.push(entry);
             }
+            Ok(entries)
         }
+        let entries = file_force_task::spawn_result_named(
+            "search index",
+            root.display().to_string(),
+            file_force_task::synchronous(root.to_path_buf(), gather).background(false),
+        )
+        .wait()
+        .unwrap_or_default();
         lock().search = Some((Instant::now(), root.to_path_buf(), entries.clone()));
-        crate::tasks::finish(job, Ok(()));
         entries
     }
 }
@@ -2206,16 +2241,32 @@ mod folder_sizes {
         queued: bool,
     }
 
+    type SizeTask = file_force_task::PreparedTask<
+        (PathBuf, fn(PathBuf) -> Result<u64, String>),
+        Result<u64, String>,
+    >;
+
+    fn size_task(path: PathBuf) -> SizeTask {
+        fn measure(path: PathBuf) -> Result<u64, String> {
+            Ok(dir_size(&path))
+        }
+        file_force_task::prepare_result_named(
+            "folder size",
+            path.display().to_string(),
+            file_force_task::synchronous(path, measure).background(false),
+        )
+    }
+
     struct State {
         slots: Mutex<HashMap<PathBuf, Slot>>,
-        queue: Mutex<Sender<(PathBuf, u64)>>,
+        queue: Mutex<Sender<SizeTask>>,
         generation: AtomicU64,
     }
 
     fn state() -> &'static State {
         static STATE: OnceLock<State> = OnceLock::new();
         STATE.get_or_init(|| {
-            let (sender, receiver) = channel::<(PathBuf, u64)>();
+            let (sender, receiver) = channel::<SizeTask>();
             let receiver = Arc::new(Mutex::new(receiver));
             for index in 0..WORKERS {
                 let receiver = receiver.clone();
@@ -2232,14 +2283,15 @@ mod folder_sizes {
         })
     }
 
-    fn worker(receiver: &Mutex<Receiver<(PathBuf, u64)>>) {
+    fn worker(receiver: &Mutex<Receiver<SizeTask>>) {
         loop {
             let next = receiver
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .recv();
-            let Ok((path, job)) = next else { return };
-            if !crate::tasks::start(job) {
+            let Ok(task) = next else { return };
+            let path = task.input().0.clone();
+            let Some(result) = task.run().wait_optional() else {
                 if let Some(slot) = state()
                     .slots
                     .lock()
@@ -2249,9 +2301,8 @@ mod folder_sizes {
                     slot.queued = false;
                 }
                 continue;
-            }
-            let bytes = dir_size(&path);
-            crate::tasks::finish(job, Ok(()));
+            };
+            let bytes = result.unwrap_or(0);
             let state = state();
             state
                 .slots
@@ -2313,10 +2364,7 @@ mod folder_sizes {
                 .queue
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .send((
-                    path.to_path_buf(),
-                    crate::tasks::queue("folder size", path.display().to_string()),
-                ));
+                .send(size_task(path.to_path_buf()));
         }
         // Keep showing the previous value while a refresh runs.
         slot.bytes

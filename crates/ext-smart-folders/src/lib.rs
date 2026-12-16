@@ -1,5 +1,5 @@
-//! Smart folders: every video, photo, script, application or duplicate on
-//! this computer, gathered in the background (Spotlight on macOS, a bounded
+//! Smart folders: every video, photo, script, application, configuration or
+//! duplicate on this computer, gathered in the background (Spotlight on macOS, a bounded
 //! walk of the home folder elsewhere or when Spotlight finds nothing).
 
 use std::collections::HashMap;
@@ -17,9 +17,11 @@ pub static MANIFEST: files_sdk::Manifest = files_sdk::Manifest {
     name: "Smart Folders",
     version: env!("CARGO_PKG_VERSION"),
     source: "Built-in",
-    summary: "Videos, photos, scripts, applications and duplicate files gathered in the background.",
+    summary: "Videos, photos, scripts, applications, configurations and duplicate files gathered in the background.",
     icon: files_sdk::Icon::Builtin("copy"),
-    adds: &["Sidebar → Smart Folders: Videos, Photos, Executables, Applications and Duplicates"],
+    adds: &[
+        "Sidebar → Smart Folders: Videos, Photos, Executables, Applications, Configurations and Duplicates",
+    ],
     permissions: &[files_sdk::Permission::ReadFiles],
     commands: &[],
     menu: &[],
@@ -34,15 +36,17 @@ pub enum SmartFolder {
     Photos,
     Executables,
     Applications,
+    Configurations,
     Duplicates,
 }
 
 impl SmartFolder {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Videos,
         Self::Photos,
         Self::Executables,
         Self::Applications,
+        Self::Configurations,
         Self::Duplicates,
     ];
 
@@ -52,6 +56,7 @@ impl SmartFolder {
             Self::Photos => "Smart Photos",
             Self::Executables => "Smart Executables",
             Self::Applications => "Smart Applications",
+            Self::Configurations => "Smart Configurations",
             Self::Duplicates => "Smart Duplicates",
         }
     }
@@ -62,6 +67,7 @@ impl SmartFolder {
             Self::Photos => IconName::Images,
             Self::Executables => IconName::SquareTerminal,
             Self::Applications => IconName::LayoutGrid,
+            Self::Configurations => IconName::Code,
             Self::Duplicates => IconName::Copy,
         }
     }
@@ -73,6 +79,7 @@ impl SmartFolder {
             Self::Photos => "photos",
             Self::Executables => "executables",
             Self::Applications => "applications",
+            Self::Configurations => "configurations",
             Self::Duplicates => "duplicates",
         }
     }
@@ -163,6 +170,11 @@ fn gather(folder: SmartFolder) -> Vec<PathBuf> {
     if folder == SmartFolder::Duplicates {
         return duplicates(walk(&home, |_| true));
     }
+    if folder == SmartFolder::Configurations {
+        let mut found = walk_configurations(&home);
+        found.truncate(MAX_FILES);
+        return found;
+    }
     let mut found = spotlight(folder, &home);
     if found.is_empty() {
         found = match folder {
@@ -239,6 +251,7 @@ fn matches_kind(folder: SmartFolder, path: &Path) -> bool {
             extension.as_str(),
             "app" | "exe" | "msi" | "appimage" | "deb" | "rpm"
         ),
+        SmartFolder::Configurations => is_configuration(path),
         SmartFolder::Duplicates => true,
     }
 }
@@ -260,7 +273,7 @@ fn spotlight(folder: SmartFolder, home: &Path) -> Vec<PathBuf> {
         SmartFolder::Photos => "kMDItemContentTypeTree == 'public.image'",
         SmartFolder::Executables => "kMDItemContentTypeTree == 'public.shell-script'",
         SmartFolder::Applications => "kMDItemContentType == 'com.apple.application-bundle'",
-        SmartFolder::Duplicates => return Vec::new(),
+        SmartFolder::Configurations | SmartFolder::Duplicates => return Vec::new(),
     };
     let mut command = std::process::Command::new("/usr/bin/mdfind");
     // Applications live outside the home folder too.
@@ -336,6 +349,67 @@ fn applications() -> Vec<PathBuf> {
         path.file_name()
             .map(|name| name.to_string_lossy().to_lowercase())
     });
+    found
+}
+
+fn is_configuration(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let extension = extension(path);
+    if matches!(extension.as_str(), "nix" | "kdl")
+        || matches!(
+            name.as_str(),
+            "configuration.nix"
+                | "hardware-configuration.nix"
+                | "flake.nix"
+                | "home.nix"
+                | "niri.kdl"
+                | "config.toml"
+                | "config.yaml"
+                | "config.yml"
+                | "settings.json"
+        )
+    {
+        return true;
+    }
+    path.components().any(|part| part.as_os_str() == ".config")
+        && matches!(
+            extension.as_str(),
+            "toml" | "yaml" | "yml" | "json" | "jsonc" | "ini" | "conf"
+        )
+}
+
+fn walk_configurations(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    let mut seen = 0;
+    while let Some(folder) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > WALK_BUDGET {
+                return found;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if (skipped(&name) && name != ".config")
+                || name.ends_with(".app")
+                || name.ends_with(".photoslibrary")
+            {
+                continue;
+            }
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => stack.push(path),
+                Ok(kind) if kind.is_file() && is_configuration(&path) => found.push(path),
+                _ => {}
+            }
+        }
+    }
     found
 }
 
@@ -482,6 +556,25 @@ mod tests {
         ));
         assert!(matches_kind(SmartFolder::Videos, Path::new("/x/clip.MP4")));
         assert!(matches_kind(SmartFolder::Photos, Path::new("/x/photo.jpg")));
+    }
+
+    #[test]
+    fn configurations_include_niri_nixos_and_dot_config() {
+        let dir = std::env::temp_dir().join(format!("file-force-configs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".config/niri")).unwrap();
+        std::fs::create_dir_all(dir.join("nixos")).unwrap();
+        std::fs::create_dir_all(dir.join(".cache")).unwrap();
+        std::fs::write(dir.join(".config/niri/niri.kdl"), "").unwrap();
+        std::fs::write(dir.join(".config/niri/theme.toml"), "").unwrap();
+        std::fs::write(dir.join("nixos/configuration.nix"), "").unwrap();
+        std::fs::write(dir.join("nixos/flake.nix"), "").unwrap();
+        std::fs::write(dir.join(".cache/ignored.nix"), "").unwrap();
+        let found = walk_configurations(&dir);
+        assert_eq!(found.len(), 4);
+        assert!(found.iter().any(|path| path.ends_with("niri.kdl")));
+        assert!(found.iter().any(|path| path.ends_with("configuration.nix")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

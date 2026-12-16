@@ -383,6 +383,9 @@ impl FileExplorer {
                             .children(self.render_finder_tags(active, palette, cx))
                             .when(settings.extensions.smart_folders, |this| {
                                 this.child(self.render_smart_folders(active, palette, cx))
+                                    .when(settings.search_filters.people_enabled, |this| {
+                                        this.child(self.render_people(active, palette, cx))
+                                    })
                             })
                             .children(self.render_mail_section(palette, cx))
                             .children(self.render_music_section(palette, cx))
@@ -1331,7 +1334,7 @@ impl FileExplorer {
         }
     }
 
-    /// Every video, photo, script, application and duplicate, gathered in the background.
+    /// Media, programs, configurations and duplicates, gathered in the background.
     fn render_smart_folders(
         &self,
         active: Location,
@@ -1354,6 +1357,36 @@ impl FileExplorer {
                 section.child(self.sidebar_item(
                     Location::Smart(folder),
                     folder.icon(),
+                    active,
+                    palette,
+                    cx,
+                ))
+            })
+            .into_any_element()
+    }
+
+    fn render_people(
+        &self,
+        active: Location,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let language = self.appearance.read(cx).language;
+        let section = v_flex().gap_0p5().child(self.section_header(
+            "people",
+            crate::settings::localized(language, "PEOPLE", "ЛЮДИ"),
+            palette,
+            cx,
+        ));
+        if self.section_collapsed("people", cx) {
+            return section.into_any_element();
+        }
+        crate::people::people()
+            .into_iter()
+            .fold(section, |section, (person, _)| {
+                section.child(self.sidebar_item(
+                    Location::Person(person.id),
+                    IconName::User,
                     active,
                     palette,
                     cx,

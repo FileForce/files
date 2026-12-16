@@ -404,32 +404,33 @@ fn warmed(path: &Path, kind: FileKind) -> bool {
     }
     drop(warm);
     let owned = path.to_path_buf();
-    let job = crate::tasks::queue("quick look read", owned.display().to_string());
-    std::thread::spawn(move || {
-        crate::tasks::start(job);
-        if owned.is_dir() {
-            let _ = crate::model::entries(crate::model::Location::from_path(&owned), "");
-        } else if crate::office_text::applies(&owned) {
-            let _ = crate::office_text::cached(&owned);
-        } else if owned
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("eml"))
-        {
-            let _ = email(&owned);
-        } else if files_ext_archive::ArchiveKind::of(&owned).is_some() {
-            let _ = archive_items(&owned);
-        } else {
-            let _ = cached_text(&owned, kind);
-        }
-        crate::tasks::finish(job, Ok(()));
-        // Not ready before the thread is done: mark it as read now.
-        WARM_DONE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get_or_insert_with(Default::default)
-            .insert(owned);
-        WARMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let task = file_force_task::Task::new((owned, kind), |input| {
+        Box::pin(async move {
+            let (owned, kind) = input;
+            if owned.is_dir() {
+                let _ = crate::model::entries(crate::model::Location::from_path(&owned), "");
+            } else if crate::office_text::applies(&owned) {
+                let _ = crate::office_text::cached(&owned);
+            } else if owned
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("eml"))
+            {
+                let _ = email(&owned);
+            } else if files_ext_archive::ArchiveKind::of(&owned).is_some() {
+                let _ = archive_items(&owned);
+            } else {
+                let _ = cached_text(&owned, kind);
+            }
+            WARM_DONE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get_or_insert_with(Default::default)
+                .insert(owned);
+            WARMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })
     });
+    let label = task.input.0.display().to_string();
+    drop(file_force_task::spawn_named("quick look read", label, task));
     false
 }
 
@@ -947,6 +948,9 @@ impl Render for QuickLookView {
 impl FileExplorer {
     /// The selection in the active pane, in any view mode.
     pub(crate) fn selected_entry_any(&self) -> Option<crate::model::Entry> {
+        if self.current_selected {
+            return crate::model::folder_entry(self.active_location());
+        }
         self.active_selection()
             .and_then(|id| crate::model::entry(&id))
     }
